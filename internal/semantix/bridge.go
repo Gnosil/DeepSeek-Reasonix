@@ -38,6 +38,9 @@ type Bridge struct {
 	hs    *HarnessSink // lazily created once a session label is known
 	dir   string       // resolved sessions dir ("" = not yet)
 	label string       // controller session label (first real session id)
+	// lastSavings is the last observed cumulative usage savings, used to
+	// attribute the incremental per-turn delta in Reuse.
+	lastSavings float64
 }
 
 // NewBridge builds a Bridge from cfg.
@@ -98,7 +101,37 @@ func (b *Bridge) Lookup(ctx context.Context, query string, limit int, scope stri
 		scope = "project"
 	}
 	args := []string{"lookup", "--query", query, "--limit", itoa(limit), "--scope", scope}
-	return execCLI(ctx, b.cfg.Binary, args)
+	out, err := runCLI(ctx, b.cfg.Binary, "", args)
+	if err != nil {
+		return ""
+	}
+	return string(out)
+}
+
+// Reuse gathers the per-turn reuse panel data (U33/H4a): the hits for query
+// plus the incremental cost savings since the last snapshot, both through
+// the shared protocol client (protocol.go). Kernel unavailable/timed out
+// degrades to a zero summary — the panel hides and the agent main loop
+// never blocks on the kernel.
+func (b *Bridge) Reuse(ctx context.Context, query string) ReuseSummary {
+	if !b.Enabled() || query == "" {
+		return ReuseSummary{}
+	}
+	hits, err := Lookup(ctx, b.cfg.Binary, "", query, 5, "project")
+	if err != nil {
+		return ReuseSummary{}
+	}
+	sum := ReuseSummary{Hits: len(hits), Sources: topSources(hits)}
+	if usage, err := Usage(ctx, b.cfg.Binary, "", ""); err == nil {
+		b.mu.Lock()
+		prev := b.lastSavings
+		b.lastSavings = usage.SavingsUSD
+		b.mu.Unlock()
+		if delta := usage.SavingsUSD - prev; delta > 0 {
+			sum.SavingsUSD = delta
+		}
+	}
+	return sum
 }
 
 // mirrorSink forwards every event to inner and mirrors the session-relevant
